@@ -56,7 +56,9 @@ Range comparisons. For these to work correctly on numeric and date fields, ensur
 { createdAt: { $gt: new Date('2024-01-01') } }
 ```
 
-**Numbers:** Values are cast to numeric type before comparison, so `9` sorts before `10` (not after, as it would in a text comparison).
+**Numbers:** Numbers are compared as numbers, so `9` sorts before `10` (not after, as it would in a text comparison).
+
+**Mixed types:** A number is only compared with numbers, a string with strings and a date with dates. Documents that hold another type in the field do *not* match.
 
 **Dates:** Dates stored as `{ $date: "ISO-8601-string" }` are compared as ISO strings, which sort correctly for chronological order.
 

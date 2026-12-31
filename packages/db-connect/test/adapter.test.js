@@ -1255,6 +1255,57 @@ describe(`Database Adapter (${ADAPTER})`, function() {
   // Expected results are what MongoDB returns: a negated condition
   // matches documents where the field is missing or null, and $nin
   // is the exact opposite of $in, including array elements
+  describe('Range queries on fields that hold different types', function() {
+    const values = {
+      five: 5,
+      ten: 10,
+      minus: -2.5,
+      numberInText: '6',
+      text: 'news',
+      empty: '',
+      yes: true,
+      nothing: null,
+      date: new Date('2024-01-01'),
+      object: { a: 1 },
+      noItems: []
+    };
+
+    beforeEach(async function() {
+      await db.collection('test').deleteMany({});
+      await db.collection('test').insertMany([
+        ...Object.entries(values).map(([ _id, value ]) => ({
+          _id,
+          value,
+          nested: { value }
+        })),
+        { _id: 'missing' }
+      ]);
+    });
+
+    const expected = [
+      [ 'a number, $gt', { $gt: 5 }, [ 'ten' ] ],
+      [ 'a number, $gte', { $gte: 5 }, [ 'five', 'ten' ] ],
+      [ 'a number, $lt', { $lt: 7 }, [ 'five', 'minus' ] ],
+      [ 'a number, $lte', { $lte: 5 }, [ 'five', 'minus' ] ],
+      [ 'a string, $gt', { $gt: '5' }, [ 'numberInText', 'text' ] ],
+      [ 'a string, $lte', { $lte: 'news' }, [ 'empty', 'numberInText', 'text' ] ],
+      [ 'a date', { $lte: new Date('2024-01-01') }, [ 'date' ] ],
+      [ 'a negated number', { $not: { $lt: 1000 } }, [
+        'date', 'empty', 'missing', 'noItems', 'nothing',
+        'numberInText', 'object', 'text', 'yes'
+      ] ]
+    ];
+
+    for (const [ name, operators, ids ] of expected) {
+      it(`should only compare values of the same type: ${name}`, async function() {
+        for (const field of [ 'value', 'nested.value' ]) {
+          const docs = await db.collection('test').find({ [field]: operators }).toArray();
+          expect(docs.map(d => d._id).sort()).to.deep.equal(ids);
+        }
+      });
+    }
+  });
+
   describe('Negated queries', function() {
     const dateA = new Date('2024-01-01T00:00:00.000Z');
     const dateB = new Date('2024-06-01T00:00:00.000Z');
@@ -2337,6 +2388,27 @@ describe(`Database Adapter (${ADAPTER})`, function() {
 
     // Typed index tests - these are PostgreSQL-specific optimizations
     // but should work (be ignored) for MongoDB as well
+    it('createIndex - should allow other types in a field with a numeric index', async function() {
+      const test = db.collection('test');
+      await test.insertOne({
+        _id: 'before',
+        price: 'on request'
+      });
+      await test.createIndex({ price: 1 }, { type: 'number' });
+      await test.insertMany([
+        {
+          _id: 'after',
+          price: ''
+        },
+        {
+          _id: 'number',
+          price: 10
+        }
+      ]);
+      const docs = await test.find({ price: { $lt: 30 } }).toArray();
+      expect(docs.map(d => d._id)).to.deep.equal([ 'number' ]);
+    });
+
     it('createIndex - should create numeric index for range queries', async function() {
       await db.collection('test').insertMany([
         {
@@ -2563,6 +2635,63 @@ describe(`Database Adapter (${ADAPTER})`, function() {
           i.key && i.key.price === 1 && i.sparse && i.type === 'number'
         );
         expect(sparseNumIdx).to.exist;
+      });
+    }
+
+    if (ADAPTER !== 'mongodb') {
+      it('range queries on a number should use a numeric index', async function() {
+        const coll = db.collection('test');
+        await coll.insertMany(Array.from({ length: 200 }, (_, i) => ({
+          _id: `doc${i}`,
+          price: i % 10 ? i : 'on request',
+          nested: { price: i }
+        })));
+        await coll.createIndex({ price: 1 }, { type: 'number' });
+        await coll.createIndex({ 'nested.price': 1 }, { type: 'number' });
+        for (const [ field, index ] of [
+          [ 'price', 'idx_test_price' ],
+          [ 'nested.price', 'idx_test_nested_price' ]
+        ]) {
+          const { sql, params } = await coll.find({ [field]: { $gt: 197 } }).explain();
+          let plan;
+          if (ADAPTER === 'sqlite') {
+            // Without the default sort, for which SQLite prefers to scan
+            const unsorted = sql.replace(/ ORDER BY .*/, '');
+            plan = db._sqlite.prepare(`EXPLAIN QUERY PLAN ${unsorted}`).all(...params)
+              .map(row => row.detail).join('\n');
+          } else {
+            const client = await db._pool.connect();
+            try {
+              await client.query('BEGIN');
+              await client.query('SET LOCAL enable_seqscan = off');
+              const explained = await client.query(`EXPLAIN ${sql}`, params);
+              plan = explained.rows.map(row => row['QUERY PLAN']).join('\n');
+              await client.query('ROLLBACK');
+            } finally {
+              client.release();
+            }
+          }
+          expect(plan).to.include(index);
+        }
+      });
+    }
+
+    if (ADAPTER === 'postgres' || ADAPTER === 'multipostgres') {
+      it('createIndex should replace a numeric index that refuses other types', async function() {
+        const coll = db.collection('test');
+        await coll.insertOne({
+          _id: 'number',
+          price: 10
+        });
+        await db._pool.query(
+          `CREATE INDEX "idx_test_price" ON ${coll._qualifiedName()} (((data->>'price')::numeric))`
+        );
+        await coll.createIndex({ price: 1 }, { type: 'number' });
+        await coll.insertOne({
+          _id: 'text',
+          price: 'on request'
+        });
+        expect(await coll.countDocuments({ price: { $gt: 5 } })).to.equal(1);
       });
     }
 

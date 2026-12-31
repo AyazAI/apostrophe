@@ -303,6 +303,13 @@ function buildWhereClause(query, params, prefix = 'data', options = {}) {
   return conditions.length > 0 ? conditions.join(' AND ') : '1';
 }
 
+const RANGE_OPERATORS = {
+  $gt: '>',
+  $gte: '>=',
+  $lt: '<',
+  $lte: '<='
+};
+
 /**
  * Build SQL conditions for MongoDB query operators.
  */
@@ -355,68 +362,28 @@ function buildOperatorClause(field, operators, params, isIdField = false) {
         break;
 
       case '$gt':
-        if (isIdField) {
-          params.push(opValue);
-          conditions.push('_id > ?');
-        } else if (opValue instanceof Date) {
-          params.push(opValue.toISOString());
-          conditions.push(`json_extract(data, '$.${escapeString(field)}.$date') > ?`);
-        } else if (typeof opValue === 'string') {
-          params.push(opValue);
-          conditions.push(`${jsonExtract} > ?`);
-        } else {
-          params.push(opValue);
-          conditions.push(`CAST(${jsonExtract} AS NUMERIC) > ?`);
-        }
-        break;
-
       case '$gte':
-        if (isIdField) {
-          params.push(opValue);
-          conditions.push('_id >= ?');
-        } else if (opValue instanceof Date) {
-          params.push(opValue.toISOString());
-          conditions.push(`json_extract(data, '$.${escapeString(field)}.$date') >= ?`);
-        } else if (typeof opValue === 'string') {
-          params.push(opValue);
-          conditions.push(`${jsonExtract} >= ?`);
-        } else {
-          params.push(opValue);
-          conditions.push(`CAST(${jsonExtract} AS NUMERIC) >= ?`);
-        }
-        break;
-
       case '$lt':
+      case '$lte': {
+        const comparison = RANGE_OPERATORS[op];
+        // As in MongoDB, numbers are only compared with numbers, and strings
+        // with strings. The type is a condition of its own, so that the
+        // comparison can use an index
         if (isIdField) {
           params.push(opValue);
-          conditions.push('_id < ?');
+          conditions.push(`_id ${comparison} ?`);
         } else if (opValue instanceof Date) {
           params.push(opValue.toISOString());
-          conditions.push(`json_extract(data, '$.${escapeString(field)}.$date') < ?`);
+          conditions.push(`json_extract(data, '$.${escapeString(field)}.$date') ${comparison} ?`);
         } else if (typeof opValue === 'string') {
           params.push(opValue);
-          conditions.push(`${jsonExtract} < ?`);
+          conditions.push(`(json_type(data, ${jsonExtractPath}) = 'text' AND ${jsonExtract} ${comparison} ?)`);
         } else {
           params.push(opValue);
-          conditions.push(`CAST(${jsonExtract} AS NUMERIC) < ?`);
+          conditions.push(`(json_type(data, ${jsonExtractPath}) IN ('integer', 'real') AND CAST(${jsonExtract} AS NUMERIC) ${comparison} ?)`);
         }
         break;
-
-      case '$lte':
-        if (isIdField) {
-          params.push(opValue);
-          conditions.push('_id <= ?');
-        } else if (opValue instanceof Date) {
-          params.push(opValue.toISOString());
-          conditions.push(`json_extract(data, '$.${escapeString(field)}.$date') <= ?`);
-        } else if (typeof opValue === 'string') {
-          params.push(opValue);
-          conditions.push(`${jsonExtract} <= ?`);
-        } else {
-          params.push(opValue);
-          conditions.push(`CAST(${jsonExtract} AS NUMERIC) <= ?`);
-        }
-        break;
+      }
 
       case '$in':
         if (!Array.isArray(opValue)) {

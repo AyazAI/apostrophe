@@ -265,6 +265,9 @@ function parseIndexDef(indexdef) {
   const sparse = /\bWHERE\b/.test(indexdef);
   const isGin = /\bUSING gin\b/.test(indexdef);
 
+  // PostgreSQL puts line breaks in CASE expressions
+  indexdef = indexdef.replace(/\s+/g, ' ');
+
   // Strip COLLATE "C" annotations so the existing expression patterns match
   // regardless of whether the JSON path has an explicit collation (introduced
   // to make byte-wise comparisons match MongoDB semantics).
@@ -326,11 +329,12 @@ function parseIndexDef(indexdef) {
       continue;
     }
 
-    // Numeric type: ((data->>'field')::numeric) or nested variant
-    const numericMatch = trimmed.match(/::numeric/);
+    // Numeric type: see buildJsonNumberPath(). The field is what is cast to
+    // numeric. Older indexes are just ((data->>'field')::numeric)
+    const numericMatch = trimmed.match(/^[\s(]*(?:CASE\b.*?\bTHEN\b)?(.*?)::numeric/);
     if (numericMatch) {
       type = 'number';
-      const fieldName = jsonPathToFieldName(trimmed);
+      const fieldName = jsonPathToFieldName(numericMatch[1]);
       if (fieldName) {
         const direction = /\bDESC\b/.test(trimmed) ? -1 : 1;
         key[fieldName] = direction;
@@ -484,6 +488,21 @@ function buildJsonTextPath(field, prefix = 'data') {
   path += /^\d+$/.test(last) ? `->>${last}` : `->>'${escapeString(last)}'`;
   return `(${path}) COLLATE "C"`;
 }
+
+// Build an expression for a field that holds a number, which is NULL if it
+// holds anything else, such as text. A plain cast to numeric fails the whole
+// statement when any document has text in the field. Range queries and
+// `number` indexes both use this expression, so the queries can use the index.
+function buildJsonNumberPath(field) {
+  return `(CASE WHEN jsonb_typeof(${buildJsonPath(field)}) = 'number' THEN (${buildJsonTextPath(field)})::numeric END)`;
+}
+
+const RANGE_OPERATORS = {
+  $gt: '>',
+  $gte: '>=',
+  $lt: '<',
+  $lte: '<='
+};
 
 /**
  * Convert a MongoDB query object to a PostgreSQL WHERE clause.
@@ -674,68 +693,26 @@ function buildOperatorClause(field, operators, params, isIdField = false) {
         break;
 
       case '$gt':
-        if (isIdField) {
-          params.push(opValue);
-          conditions.push(`_id > $${params.length}`);
-        } else if (opValue instanceof Date) {
-          params.push(opValue.toISOString());
-          conditions.push(`${jsonPath}->>'$date' > $${params.length}`);
-        } else if (typeof opValue === 'string') {
-          params.push(opValue);
-          conditions.push(`${jsonTextPath} > $${params.length}`);
-        } else {
-          params.push(opValue);
-          conditions.push(`(NULLIF(${jsonTextPath}, ''))::numeric > $${params.length}`);
-        }
-        break;
-
       case '$gte':
-        if (isIdField) {
-          params.push(opValue);
-          conditions.push(`_id >= $${params.length}`);
-        } else if (opValue instanceof Date) {
-          params.push(opValue.toISOString());
-          conditions.push(`${jsonPath}->>'$date' >= $${params.length}`);
-        } else if (typeof opValue === 'string') {
-          params.push(opValue);
-          conditions.push(`${jsonTextPath} >= $${params.length}`);
-        } else {
-          params.push(opValue);
-          conditions.push(`(NULLIF(${jsonTextPath}, ''))::numeric >= $${params.length}`);
-        }
-        break;
-
       case '$lt':
+      case '$lte': {
+        const comparison = RANGE_OPERATORS[op];
         if (isIdField) {
           params.push(opValue);
-          conditions.push(`_id < $${params.length}`);
+          conditions.push(`_id ${comparison} $${params.length}`);
         } else if (opValue instanceof Date) {
           params.push(opValue.toISOString());
-          conditions.push(`${jsonPath}->>'$date' < $${params.length}`);
+          conditions.push(`${jsonPath}->>'$date' ${comparison} $${params.length}`);
         } else if (typeof opValue === 'string') {
+          // As in MongoDB, a string is only compared with strings
           params.push(opValue);
-          conditions.push(`${jsonTextPath} < $${params.length}`);
+          conditions.push(`(jsonb_typeof(${jsonPath}) = 'string' AND ${jsonTextPath} ${comparison} $${params.length})`);
         } else {
           params.push(opValue);
-          conditions.push(`(NULLIF(${jsonTextPath}, ''))::numeric < $${params.length}`);
+          conditions.push(`${buildJsonNumberPath(field)} ${comparison} $${params.length}`);
         }
         break;
-
-      case '$lte':
-        if (isIdField) {
-          params.push(opValue);
-          conditions.push(`_id <= $${params.length}`);
-        } else if (opValue instanceof Date) {
-          params.push(opValue.toISOString());
-          conditions.push(`${jsonPath}->>'$date' <= $${params.length}`);
-        } else if (typeof opValue === 'string') {
-          params.push(opValue);
-          conditions.push(`${jsonTextPath} <= $${params.length}`);
-        } else {
-          params.push(opValue);
-          conditions.push(`(NULLIF(${jsonTextPath}, ''))::numeric <= $${params.length}`);
-        }
-        break;
+      }
 
       case '$in':
         if (!Array.isArray(opValue)) {
@@ -2038,17 +2015,7 @@ class PostgresCollection {
       }
 
       if (type === 'number') {
-        // Build path to extract text and cast to numeric
-        let path = 'data';
-        if (parts.length === 1) {
-          path = `data->>'${escapeString(parts[0])}'`;
-        } else {
-          for (let i = 0; i < parts.length - 1; i++) {
-            path += `->'${escapeString(parts[i])}'`;
-          }
-          path += `->>'${escapeString(parts[parts.length - 1])}'`;
-        }
-        return `(${path})::numeric`;
+        return buildJsonNumberPath(field);
       }
 
       // Default: text extraction for equality/text queries.
@@ -2090,13 +2057,19 @@ class PostgresCollection {
 
     // Before TTL support, expireAfterSeconds was ignored, leaving a plain
     // text index under the same name. CREATE INDEX IF NOT EXISTS would keep
-    // it, and the expiration query can't use it, so replace it once
-    if (options.expireAfterSeconds != null) {
+    // it, and the expiration query can't use it, so replace it once.
+    // The same goes for `number` indexes that cast every value to numeric:
+    // range queries can't use them, and they refuse documents with text
+    // in the field
+    const required = (options.expireAfterSeconds != null)
+      ? '$date'
+      : (indexType === 'number' && 'jsonb_typeof');
+    if (required) {
       const existing = await this._pool.query(
         'SELECT indexdef FROM pg_indexes WHERE schemaname = $1 AND indexname = $2',
         [ this._schema || 'public', indexName ]
       );
-      if (existing.rows[0] && !existing.rows[0].indexdef.includes('$date')) {
+      if (existing.rows[0] && !existing.rows[0].indexdef.includes(required)) {
         const schemaPrefix = this._schema ? `"${escapeIdentifier(this._schema)}".` : '';
         await this._pool.query(
           `DROP INDEX IF EXISTS ${schemaPrefix}"${escapeIdentifier(indexName)}"`
